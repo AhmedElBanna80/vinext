@@ -7,7 +7,9 @@
  * React calls `__webpack_chunk_load__` for each chunk a reference's row names
  * (see server/app-client-reference-manifest.ts), and requires the reference
  * once they load. Its module chunk registers the reference as it evaluates
- * (see plugins/rsc-client-reference-loaders.ts). The other chunks load the way
+ * (see plugins/rsc-client-reference-loaders.ts), or, when the registering
+ * module isn't the chunk's facade, the host chunk's import of that module
+ * does (see build/client-reference-chunks.ts). The other chunks load the way
  * Vite's preload helper loads a dynamic import's dependencies: JS chunks are
  * modulepreloaded, the module chunk evaluates once its stylesheets load, and
  * a failure dispatches `vite:preloadError`.
@@ -41,11 +43,33 @@ export const clientReferences: Record<string, () => Promise<ClientReferenceExpor
   },
 );
 
+// A link with each resolved href in the document, and a stylesheet with each.
+// Reading every link's href for each chunk would make loading N chunks cost
+// N * N reads, as the server-rendered head modulepreloads each chunk. A cached
+// link only answers while it is still in this document's tree (not another
+// document or a shadow root) with that href (and rel), and any other check
+// rescans, so links React or the app adds, removes
+// or changes are seen as an exact scan sees them.
+let linksByHref = new Map<string, HTMLLinkElement>();
+let stylesheetsByHref = new Map<string, HTMLLinkElement>();
+
 function isLinked(href: string, stylesheet: boolean): boolean {
-  for (const link of document.getElementsByTagName("link")) {
-    if (link.href === href && (!stylesheet || link.rel === "stylesheet")) return true;
+  const cached = (stylesheet ? stylesheetsByHref : linksByHref).get(href);
+  if (
+    cached?.getRootNode() === document &&
+    cached.href === href &&
+    (!stylesheet || cached.rel === "stylesheet")
+  ) {
+    return true;
   }
-  return false;
+  linksByHref = new Map();
+  stylesheetsByHref = new Map();
+  for (const link of document.getElementsByTagName("link")) {
+    const linkHref = link.href;
+    linksByHref.set(linkHref, link);
+    if (link.rel === "stylesheet") stylesheetsByHref.set(linkHref, link);
+  }
+  return (stylesheet ? stylesheetsByHref : linksByHref).has(href);
 }
 
 function appendLink(url: string, stylesheet: boolean): HTMLLinkElement | null {
@@ -60,6 +84,8 @@ function appendLink(url: string, stylesheet: boolean): HTMLLinkElement | null {
   const nonce = nonceMeta?.nonce || nonceMeta?.getAttribute("nonce");
   if (nonce) link.setAttribute("nonce", nonce);
   document.head.appendChild(link);
+  linksByHref.set(href, link);
+  if (stylesheet) stylesheetsByHref.set(href, link);
   return link;
 }
 
@@ -103,6 +129,20 @@ function loadChunk(chunkId: string): Promise<unknown> {
       // load. Vite wraps this import in that helper, which dispatches
       // vite:preloadError when it fails.
       return Promise.all(css.map(loadStylesheet)).then(() => import(/* @vite-ignore */ file!));
+    }
+    case CLIENT_REFERENCE_CHUNK_KIND.hosted: {
+      // The chunk holds the registering module without running it as it
+      // loads, as with Rolldown's strictExecutionOrder. The host's import of
+      // that module is the call site the bundler rewrote to run it.
+      const [index, host, ...css] = url.split(CLIENT_REFERENCE_CHUNK_URL_SEPARATOR);
+      return Promise.all(css.map(loadStylesheet))
+        .then(
+          () =>
+            import(/* @vite-ignore */ host!) as Promise<{
+              default: readonly (() => Promise<unknown>)[];
+            }>,
+        )
+        .then((hostModule) => hostModule.default[Number(index)]!());
     }
     case CLIENT_REFERENCE_CHUNK_KIND.preload:
       appendLink(url, false);

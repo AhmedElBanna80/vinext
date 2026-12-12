@@ -8,7 +8,7 @@
  * Both `prerenderPages()` and `prerenderApp()` are tested against the
  * `pages-basic` and `app-basic` fixtures respectively.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vite-plus/test";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vite-plus/test";
 import fs from "node:fs";
 import { createServer, type Server } from "node:http";
 import os from "node:os";
@@ -376,7 +376,7 @@ describe("prerenderApp — RSC extraction", () => {
         routes,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(requestedPaths).toContain("/docs");
@@ -442,7 +442,7 @@ describe("prerenderApp — RSC extraction", () => {
         ],
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(requestedPaths).toContain("/docs/robots.txt");
@@ -534,7 +534,7 @@ describe("prerenderApp — RSC extraction", () => {
           ],
           outDir,
           config,
-          _prodServer: { server, port },
+          _prodServer: { port },
         });
 
         for (const route of ["/manifest.webmanifest", "/icon"]) {
@@ -600,7 +600,7 @@ describe("prerenderApp — RSC extraction", () => {
         routes,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(findRoute(prerenderResult.routes, "/")).toMatchObject({
@@ -671,7 +671,7 @@ describe("prerenderApp — RSC extraction", () => {
         routes,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(findRoute(prerenderResult.routes, "/")).toMatchObject({
@@ -738,7 +738,7 @@ describe("prerenderApp — RSC extraction", () => {
         routes,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(findRoute(prerenderResult.routes, "/")).toMatchObject({
@@ -802,7 +802,7 @@ describe("prerenderApp — RSC extraction", () => {
         routes,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       const route = findRoute(prerenderResult.routes, "/");
@@ -855,7 +855,7 @@ describe("prerenderApp — special errors that escape the shell", () => {
         routes: await appRouter(appDir),
         outDir,
         config: await resolveNextConfig({}),
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
       const read = (file: string) =>
         fs.existsSync(path.join(outDir, file))
@@ -1010,7 +1010,7 @@ describe("prerenderPages — basePath export", () => {
         pagesDir,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(requestedPaths).toEqual(expect.arrayContaining(["/docs", "/docs/about"]));
@@ -1418,9 +1418,10 @@ describe("prerenderApp — default mode (app-basic)", () => {
   let outDir: string;
   let results: PrerenderRouteResult[];
   let nextPhaseAfterPrerender: string | undefined;
+  let rscBundlePath: string;
 
   beforeAll(async () => {
-    const rscBundlePath = await buildAppFixture(APP_FIXTURE);
+    rscBundlePath = await buildAppFixture(APP_FIXTURE);
     outDir = tmpDir("vinext-prerender-app-");
 
     const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
@@ -1452,6 +1453,56 @@ describe("prerenderApp — default mode (app-basic)", () => {
   afterAll(() => {
     fs.rmSync(outDir, { recursive: true, force: true });
   });
+
+  it("discovers the metadata routes Next.js prerenders as CDN warm targets", async () => {
+    // Next.js builds every static metadata file, and a code-generated one
+    // unless it is dynamic: one under a dynamic segment only for its own
+    // generateStaticParams, generated sitemaps per generateSitemaps id.
+    const { discoverPrerenderPathManifest } =
+      await import("../packages/vinext/src/build/prerender-paths.js");
+    const manifest = await discoverPrerenderPathManifest({
+      root: APP_FIXTURE,
+      rscBundlePath,
+      pagesDir: null,
+    });
+    const metadataRoutes = Object.fromEntries(
+      Object.entries(manifest?.routePatterns ?? {}).flatMap(([pathname, route]) =>
+        route.metadataRoute ? [[pathname, route.pattern]] : [],
+      ),
+    );
+
+    expect(manifest?.routeHandlerPaths).toEqual(
+      expect.arrayContaining(Object.keys(metadataRoutes)),
+    );
+    expect(metadataRoutes).toMatchObject({
+      "/favicon.ico": "/favicon.ico",
+      "/about/opengraph-image.png": "/about/opengraph-image.png",
+      "/metadata-dynamic-static/-/opengraph-image.png":
+        "/metadata-dynamic-static/-/opengraph-image.png",
+      "/sitemap.xml": "/sitemap.xml",
+      "/robots.txt": "/robots.txt",
+      "/icon": "/icon",
+      "/products/sitemap/0.xml": "/products/sitemap.xml",
+      "/products/sitemap/featured.xml": "/products/sitemap.xml",
+      "/metadata-invalid-id-sibling/icon/good": "/metadata-invalid-id-sibling/icon",
+      "/metadata-static-params/public-post/opengraph-image":
+        "/metadata-static-params/:slug/opengraph-image",
+      "/metadata-storage/force-static/opengraph-image":
+        "/metadata-storage/force-static/opengraph-image",
+    });
+    // No generateStaticParams of its own, so Next.js renders it on request.
+    expect(Object.values(metadataRoutes)).not.toContain("/blog/:slug/opengraph-image");
+    // Generated sitemaps replace the base sitemap URL.
+    expect(metadataRoutes).not.toHaveProperty("/products/sitemap.xml");
+    // Image routes are warmed at the URL the rendered page links them with.
+    const html = fs.readFileSync(path.join(outDir, "index.html"), "utf8");
+    for (const pathname of ["/favicon.ico", "/icon"]) {
+      const search = manifest?.routePatterns?.[pathname]?.metadataSearch;
+      expect(search).toMatch(/^\?[0-9a-f]{16}$/);
+      expect(html).toContain(`href="${pathname}${search}"`);
+    }
+    expect(manifest?.routePatterns?.["/sitemap.xml"]?.metadataSearch).toBeUndefined();
+  }, 60_000);
 
   // As in Next.js, whose build fails on a prerender error, a page that throws
   // is not stored, even when an error.tsx catches the error (#4394).
@@ -1850,12 +1901,44 @@ describe("prerenderApp — default mode (app-basic)", () => {
     },
   );
 
-  // A Suspense boundary caught the special error, so the shell rendered.
-  it("writes a special error caught under loading.tsx as a 200", () => {
-    const r = findRoute(results, "/nextjs-compat/isr-special-error/loading-not-found");
-    expect(r).toMatchObject({ status: "rendered", revalidate: 60 });
-    expect(r).not.toHaveProperty("responseStatus");
-  });
+  // A Suspense boundary caught the special error, so the shell rendered. As in
+  // Next.js's build, the page is written with the error's status and location,
+  // beside the fallback it rendered and the page's RSC payload.
+  // Ported from Next.js: test/e2e/prerendered-http-status-codes/index.test.ts
+  // https://github.com/vercel/next.js/blob/v16.4.6/test/e2e/prerendered-http-status-codes/index.test.ts
+  it.each([
+    {
+      route: "/nextjs-compat/isr-special-error/loading-not-found",
+      responseStatus: 404,
+      location: undefined,
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    },
+    {
+      route: "/nextjs-compat/isr-special-error/loading-redirect",
+      responseStatus: 307,
+      location: "/nextjs-compat/nav-redirect-result",
+      digest: "NEXT_REDIRECT;",
+    },
+    {
+      route: "/nextjs-compat/isr-special-error/rsc-first-suspense-not-found",
+      responseStatus: 404,
+      location: undefined,
+      digest: "NEXT_HTTP_ERROR_FALLBACK;404",
+    },
+  ])(
+    "writes $route's special error a Suspense boundary caught with status $responseStatus",
+    ({ route, responseStatus, location, digest }) => {
+      const r = findRoute(results, route);
+      expect(r).toMatchObject({ status: "rendered", revalidate: 60, responseStatus });
+      if (r?.status !== "rendered") throw new Error(`expected ${route} to render`);
+      expect(r.headers?.location).toBe(location);
+      const html = fs.readFileSync(path.join(outDir, `${route.slice(1)}.html`), "utf8");
+      expect(html).toContain("<p>loading</p>");
+      expect(html).toContain(`data-dgst="${digest}`);
+      const rsc = fs.readFileSync(path.join(outDir, `${route.slice(1)}.rsc`), "utf8");
+      expect(rsc).toContain(digest);
+    },
+  );
 
   // ── API routes — always skipped ────────────────────────────────────────────
 
@@ -1980,6 +2063,43 @@ describe("runPrerender — hybrid app+pages (app-basic)", () => {
   });
 });
 
+describe("prerenderApp — prerender server health", () => {
+  it("fails the build when the prerender server drops connections", async () => {
+    const outDir = tmpDir("vinext-prerender-server-health-");
+    // Stands in for a forked prerender server that died mid-build.
+    const server = createServer((req) => req.socket.destroy());
+    const port = await listen(server);
+    const transportErrors: unknown[] = [];
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const appDir = path.resolve(import.meta.dirname, "fixtures/app-prerender-open-handle/app");
+
+      await expect(
+        prerenderApp({
+          mode: "default",
+          rscBundlePath: path.join(outDir, "dist", "server", "index.js"),
+          routes: await appRouter(appDir),
+          outDir,
+          config: await resolveNextConfig({}),
+          _prodServer: {
+            port,
+            recordRenderError: (err) => transportErrors.push(err),
+            assertHealthy: () => {
+              if (transportErrors.length > 0) throw new Error("prerender server exited");
+            },
+          },
+        }),
+      ).rejects.toThrow("prerender server exited");
+      expect(transportErrors.length).toBeGreaterThan(0);
+    } finally {
+      await closeServer(server);
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () => {
   // Ported from Next.js: test/production/app-dir/generate-static-params-errors/generate-static-params-errors.test.ts
   // https://github.com/vercel/next.js/blob/canary/test/production/app-dir/generate-static-params-errors/generate-static-params-errors.test.ts
@@ -2035,7 +2155,7 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
         routes,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       const route = result.routes.find((r) => r.route.includes("slug"));
@@ -2095,7 +2215,7 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
         routes,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       const route = result.routes.find((r) => r.route.includes("slug"));
@@ -2142,7 +2262,7 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
         routes,
         outDir,
         config: await resolveNextConfig({}),
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(result.routes).toContainEqual({
@@ -2199,7 +2319,7 @@ describe("prerender — generateStaticParams/getStaticPaths errors (#1982)", () 
         pagesDir,
         outDir,
         config,
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       const route = result.routes.find((r) => r.route.includes("posts"));
@@ -2325,6 +2445,109 @@ describe("prerenderPages — getStaticPaths dot segments (#4583)", () => {
   }
 });
 
+// Next.js reads an optional catch-all set to undefined, null or false as the
+// route's root path (build/static-paths/pages.ts and app.ts validateParams).
+// Ported from Next.js: test/e2e/dynamic-optional-routing/dynamic-optional-routing.test.ts
+// https://github.com/vercel/next.js/blob/canary/test/e2e/dynamic-optional-routing/dynamic-optional-routing.test.ts
+describe("prerender path discovery — optional catch-all static params", () => {
+  it("warms a Pages optional catch-all's root path for undefined, null and false", async () => {
+    const fixtureDir = path.resolve(
+      import.meta.dirname,
+      "./fixtures/pages-static-paths-optional-catchall",
+    );
+    const pagesBundlePath = await buildPagesFixture(fixtureDir);
+    const { discoverPrerenderPathManifest } =
+      await import("../packages/vinext/src/build/prerender-paths.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+
+    const manifest = await discoverPrerenderPathManifest({
+      root: fixtureDir,
+      pagesBundlePath,
+      appDir: null,
+      pagesDir: path.join(fixtureDir, "pages"),
+      nextConfig: await resolveNextConfig({}),
+    });
+
+    expect([...(manifest?.pagesPaths ?? [])].sort()).toEqual([
+      "/",
+      "/false",
+      "/false/a",
+      "/null",
+      "/null/a",
+      "/undefined",
+      "/undefined/a",
+    ]);
+  }, 60_000);
+
+  it("fails warm-up discovery for a Pages optional catch-all left out", async () => {
+    const fixtureDir = path.resolve(
+      import.meta.dirname,
+      "./fixtures/pages-static-paths-optional-catchall-missing",
+    );
+    const pagesBundlePath = await buildPagesFixture(fixtureDir);
+    const { discoverPrerenderPathManifest } =
+      await import("../packages/vinext/src/build/prerender-paths.js");
+    const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+
+    await expect(
+      discoverPrerenderPathManifest({
+        root: fixtureDir,
+        pagesBundlePath,
+        appDir: null,
+        pagesDir: path.join(fixtureDir, "pages"),
+        nextConfig: await resolveNextConfig({}),
+      }),
+    ).rejects.toThrow(
+      "A required parameter (slug) was not provided as an array received undefined in getStaticPaths for /invalid/[[...slug]]",
+    );
+  }, 60_000);
+
+  it("prerenders and warms an App optional catch-all's root path for undefined", async () => {
+    const fixtureDir = path.resolve(
+      import.meta.dirname,
+      "./fixtures/app-static-params-optional-catchall",
+    );
+    const rscBundlePath = await buildAppFixture(fixtureDir);
+    const outDir = tmpDir("vinext-prerender-optional-catchall-");
+    try {
+      const { prerenderApp } = await import("../packages/vinext/src/build/prerender.js");
+      const { discoverPrerenderPathManifest } =
+        await import("../packages/vinext/src/build/prerender-paths.js");
+      const { appRouter } = await import("../packages/vinext/src/routing/app-router.js");
+      const { resolveNextConfig } = await import("../packages/vinext/src/config/next-config.js");
+      const config = await resolveNextConfig({});
+
+      const result = await prerenderApp({
+        mode: "default",
+        rscBundlePath,
+        routes: await appRouter(path.join(fixtureDir, "app")),
+        outDir,
+        config,
+      });
+      expect(result.routes.filter((route) => route.status === "error")).toEqual([]);
+      expect(fs.readFileSync(path.join(outDir, "undefined.html"), "utf8")).toContain(
+        "optional route: <!-- -->undefined",
+      );
+      expect(fs.readFileSync(path.join(outDir, "undefined/a.html"), "utf8")).toContain(
+        "optional route: <!-- -->[a]",
+      );
+      // A set without the optional catch-all prerenders none of the route's
+      // paths, as in Next.js (build/static-paths/app.ts hadAllParamsGenerated).
+      expect(fs.existsSync(path.join(outDir, "missing"))).toBe(false);
+
+      const manifest = await discoverPrerenderPathManifest({
+        root: fixtureDir,
+        rscBundlePath,
+        pagesDir: null,
+        nextConfig: config,
+      });
+      expect([...(manifest?.paths ?? [])].sort()).toEqual(["/", "/undefined", "/undefined/a"]);
+    } finally {
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
 describe("prerenderApp — layout generateStaticParams", () => {
   // Next.js walks every segment of a route's loader tree top-down, passing each
   // parent param set to the next generateStaticParams, layouts included
@@ -2382,7 +2605,7 @@ describe("prerenderApp — layout generateStaticParams", () => {
         routes: await appRouter(appDir),
         outDir,
         config: await resolveNextConfig({ output: "export" }),
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(findRoute(result.routes, "/en/news/details")).toMatchObject({
@@ -2450,13 +2673,13 @@ describe("prerenderApp — layout generateStaticParams", () => {
         routes: await appRouter(appDir),
         outDir,
         config: await resolveNextConfig({ output: "export" }),
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
 
       expect(result.routes.find((route) => route.route === "/:id/details")).toMatchObject({
         status: "error",
         error: expect.stringContaining(
-          "Parameter id from generateStaticParams for /:id/details must be a string.",
+          "A required parameter (id) was not provided as a string received object in generateStaticParams for /[id]/details",
         ),
       });
       expect(renderedPaths.filter((pathname) => pathname.endsWith("/details"))).toEqual([]);
@@ -2528,7 +2751,7 @@ describe("prerenderApp — layout generateStaticParams contract", () => {
         routes: await appRouter(appDir),
         outDir: path.join(root, "out"),
         config: await resolveNextConfig({}),
-        _prodServer: { server, port },
+        _prodServer: { port },
       });
       return { result, renderedPaths, staticParamRequests };
     } finally {
@@ -2565,7 +2788,7 @@ describe("prerenderApp — layout generateStaticParams contract", () => {
       status: "error",
       fatal: true,
       error: expect.stringContaining(
-        "Parameter id from generateStaticParams for /:id/details must be a string.",
+        "A required parameter (id) was not provided as a string received object in generateStaticParams for /[id]/details",
       ),
     });
     expect(renderedPaths.filter((pathname) => pathname.endsWith("/details"))).toEqual([]);
@@ -2586,7 +2809,7 @@ describe("prerenderApp — layout generateStaticParams contract", () => {
       status: "error",
       fatal: true,
       error: expect.stringContaining(
-        "Parameter id from generateStaticParams for /:id/mid/:slug must be a string.",
+        "A required parameter (id) was not provided as a string received object in generateStaticParams for /[id]/mid/[slug]",
       ),
     });
     expect(renderedPaths.filter((pathname) => pathname.includes("/mid/"))).toEqual([]);
@@ -2796,9 +3019,47 @@ describe("routeStaticParamSets", () => {
     ).toThrow('Missing: "b".');
   });
 
+  // Next.js's message for a present undefined required param, which the
+  // discovery endpoints keep through JSON (prerender-static-params-json.ts).
+  it("rejects a required param set to undefined with Next.js's message", () => {
+    expect(() => routeStaticParamSets({ pattern: "/:id" }, [{ id: undefined }])).toThrow(
+      "A required parameter (id) was not provided as a string received undefined in generateStaticParams for /[id]",
+    );
+  });
+
+  // Under partial prerendering Next.js validates an incomplete set up to its
+  // first missing param (build/static-paths/app.ts validateParams).
+  it("validates an incomplete set's params before the missing one under partial prerendering", () => {
+    const route = { pattern: "/:locale/:filterSlugs*" };
+    expect(routeStaticParamSets(route, [{ locale: "en" }], { partialPrerender: true })).toEqual([]);
+    expect(() =>
+      routeStaticParamSets(route, [{ locale: 123 }], { partialPrerender: true }),
+    ).toThrow(
+      "A required parameter (locale) was not provided as a string received number in generateStaticParams for /[locale]/[[...filterSlugs]]",
+    );
+    // Without partial prerendering an incomplete set is never validated.
+    expect(routeStaticParamSets(route, [{ locale: 123 }])).toEqual([]);
+  });
+
+  // A complete set stops at its first falsy param under partial prerendering
+  // too, so it names no concrete path instead of failing the build.
+  it("stops at a falsy param in a complete set under partial prerendering", () => {
+    const route = { pattern: "/:lang/:slug" };
+    const sets = [
+      { lang: "en", slug: undefined },
+      { lang: "fr", slug: "a" },
+    ];
+    expect(routeStaticParamSets(route, sets, { partialPrerender: true })).toEqual([
+      { lang: "fr", slug: "a" },
+    ]);
+    expect(() => routeStaticParamSets(route, sets)).toThrow(
+      "A required parameter (slug) was not provided as a string received undefined",
+    );
+  });
+
   it("rejects a set whose value does not fit its segment", () => {
     expect(() => routeStaticParamSets({ pattern: "/:id" }, [{ id: 1 }])).toThrow(
-      "Parameter id from generateStaticParams for /:id must be a string.",
+      "A required parameter (id) was not provided as a string received number in generateStaticParams for /[id]",
     );
   });
 });
@@ -2872,7 +3133,7 @@ describe("prerenderApp — cacheComponents PPR fallback-shell artifacts", () => 
           routes,
           outDir,
           config,
-          _prodServer: { server, port },
+          _prodServer: { port },
         });
       } finally {
         if (previousExperimentalFallbackShells === undefined) {
@@ -3261,11 +3522,12 @@ describe("resolveParentParams", () => {
     // Ported from Next.js: test/e2e/app-dir/app-root-params-getters/generate-static-params.test.ts
     // https://github.com/vercel/next.js/blob/canary/test/e2e/app-dir/app-root-params-getters/generate-static-params.test.ts
     const child = mockRoute("/:lang/:locale/other/:slug", { layoutPrefixes: ["/:lang/:locale"] });
+    const layoutGenerateStaticParams = vi.fn(async () => [
+      { lang: "en", locale: "us" },
+      { lang: "es", locale: "es" },
+    ]);
     const staticParamsMap: StaticParamsMap = {
-      "layouts:[lang]/[locale]": async () => [
-        { lang: "en", locale: "us" },
-        { lang: "es", locale: "es" },
-      ],
+      "layouts:[lang]/[locale]": layoutGenerateStaticParams,
     };
 
     const result = await resolveParentParams(child, staticParamsMap);
@@ -3274,6 +3536,11 @@ describe("resolveParentParams", () => {
       { lang: "en", locale: "us" },
       { lang: "es", locale: "es" },
     ]);
+    // The layout's root param errors name the route being built.
+    expect(layoutGenerateStaticParams).toHaveBeenCalledWith({
+      params: {},
+      route: "/:lang/:locale/other/:slug",
+    });
   });
 
   it("resolves parent params from layouts, never from a sibling page at the same prefix", async () => {

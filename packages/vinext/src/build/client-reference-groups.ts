@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "pathslash";
-import type { Rollup } from "vite";
-import { parseModuleRecord } from "../plugins/ast-utils.js";
+import { parseSync, type Rollup } from "vite";
 import { actionOwnerRouteEntryIds } from "./action-owner-manifest.js";
 
 /**
@@ -52,9 +51,29 @@ function inRenderOrder(files: readonly string[]): string[] {
     .map(({ file }) => file);
 }
 
+/**
+ * The files a route renders whatever its render does: its page, layouts and
+ * templates, and each slot's page with its layouts, or its default without
+ * one. A slot's own layout wraps only its page (see
+ * `app-page-route-wiring.tsx`). Boundaries (loading, error, not-found and the
+ * like) render only when something triggers them.
+ */
+function renderedRouteFiles(route: ClientReferenceGroupRoute): string[] {
+  return [
+    route.pagePath,
+    ...route.layouts,
+    ...route.templates,
+    ...route.parallelSlots.flatMap((slot) => [
+      ...(slot.pagePath ? [slot.pagePath, slot.layoutPath] : [slot.defaultPath]),
+      ...(slot.configLayoutPaths ?? []),
+    ]),
+  ].filter((value): value is string => typeof value === "string");
+}
+
 function interceptEntryIds(intercept: ClientReferenceGroupIntercept): string[] {
   return [
     intercept.pagePath,
+    intercept.ownerDefaultPath,
     ...intercept.layoutPaths,
     ...(intercept.loadingPaths ?? []),
     intercept.notFoundPath,
@@ -204,6 +223,16 @@ export type ClientReferencePreloadPlan = {
   files: string[][];
   /** Each route pattern's files, as indices into `files`. */
   routes: Map<string, number[]>;
+  /**
+   * Each route pattern's files that render whatever its render does (see
+   * `renderedRouteFiles`), in render order, as indices into `files`.
+   */
+  rendered: Map<string, number[]>;
+  /**
+   * The client references each file in `rendered` reaches through static
+   * imports alone, by its index in `files`; empty for the other files.
+   */
+  staticFiles: string[][];
   /** The files of a render without a route, as indices into `files`. */
   routeless: number[];
   /**
@@ -244,7 +273,11 @@ export function collectClientReferencePreloadPlan(options: {
     return info;
   };
   const reached = new Set<string>();
-  const referencesReachedFrom = (roots: readonly string[], stopAt?: ReadonlySet<string>) => {
+  const referencesReachedFrom = (
+    roots: readonly string[],
+    stopAt?: ReadonlySet<string>,
+    staticOnly = false,
+  ) => {
     const references: string[] = [];
     const visited = new Set<string>();
     const stack = roots.map(canonicalize).reverse();
@@ -262,7 +295,9 @@ export function collectClientReferencePreloadPlan(options: {
       }
       const info = getModuleInfo(id);
       if (!info) continue;
-      const imports = [...info.importedIds, ...info.dynamicallyImportedIds];
+      const imports = staticOnly
+        ? info.importedIds
+        : [...info.importedIds, ...info.dynamicallyImportedIds];
       for (let index = imports.length - 1; index >= 0; index--) stack.push(imports[index]!);
     }
     return references;
@@ -281,6 +316,7 @@ export function collectClientReferencePreloadPlan(options: {
     return index;
   };
   const routes = new Map<string, number[]>();
+  const rendered = new Map<string, number[]>();
   const interceptFiles: string[] = [];
   for (const route of options.routes) {
     const indices = inRenderOrder(
@@ -292,6 +328,12 @@ export function collectClientReferencePreloadPlan(options: {
     ).map(fileIndex);
     // Patterns are unique, but a duplicate must still preload both routes.
     routes.set(route.pattern, [...new Set([...(routes.get(route.pattern) ?? []), ...indices])]);
+    rendered.set(route.pattern, [
+      ...new Set([
+        ...(rendered.get(route.pattern) ?? []),
+        ...inRenderOrder(renderedRouteFiles(route)).map(fileIndex),
+      ]),
+    ]);
     for (const intercept of [
       ...route.parallelSlots.flatMap((slot) => slot.interceptingRoutes),
       ...route.siblingIntercepts,
@@ -300,6 +342,11 @@ export function collectClientReferencePreloadPlan(options: {
     }
   }
   const routeless = [...new Set((options.routelessFiles ?? []).map(fileIndex))];
+  const fileIds = [...fileIndices.keys()];
+  const staticFiles = files.map((): string[] => []);
+  for (const index of new Set([...rendered.values()].flat())) {
+    staticFiles[index] = referencesReachedFrom([fileIds[index]!], undefined, true);
+  }
   // Only for `reached`: an intercept's references load during its render.
   referencesReachedFrom(interceptFiles);
 
@@ -342,7 +389,7 @@ export function collectClientReferencePreloadPlan(options: {
   const staticOnly = [...new Set(files.flat())].filter(
     (id) => !always.has(id) && !dynamicallyReached.has(id),
   );
-  return { always: [...always], files, routes, routeless, staticOnly };
+  return { always: [...always], files, routes, rendered, staticFiles, routeless, staticOnly };
 }
 
 /** Export names an importer uses from a module, or `"*"` for all of them. */
@@ -388,8 +435,9 @@ export async function readClientModuleBindings(options: {
   resolve: (specifier: string) => Promise<string | null>;
 }): Promise<ModuleBindings | undefined> {
   const { code } = options;
-  const record = parseModuleRecord(code, "js");
-  if (!record) return undefined;
+  const parsed = parseSync("file.js", code, { lang: "js" });
+  if (parsed.errors.length) return undefined;
+  const record = parsed.module;
   const specifiers = new Set([
     ...record.staticImports.map((statement) => statement.moduleRequest.value),
     ...record.staticExports.flatMap((statement) =>
@@ -409,22 +457,29 @@ export async function readClientModuleBindings(options: {
     ids.set(specifier, id);
   }
 
-  // The record lists `import { a } from "./a"; export { a };` as an indirect
-  // export entry on the import statement, located at the `a` specifier.
+  // Oxc records re-exported imports on the import statement, including
+  // namespace imports since https://github.com/oxc-project/oxc/pull/29196.
   const isIndirect = (statement: { start: number }) => code.startsWith("import", statement.start);
 
-  // Import statements and `export { … }` / `export * …` lists emit no code of
-  // their own. Their removal also shows which imported bindings the rest of
-  // the module never references.
-  const exportList = /export\s*[{*]/y;
-  const ranges = [
-    ...record.staticImports,
-    ...record.staticExports.filter((statement) => {
+  // Exclude imports and export lists from both the size and the binding usage check.
+  let ranges: { start: number; end: number }[];
+  if (record.staticExports.some(isIndirect)) {
+    // Only the lazy AST has the full export statements in source order.
+    ranges = parsed.program.body.filter(
+      (node) =>
+        node.type === "ImportDeclaration" ||
+        node.type === "ExportAllDeclaration" ||
+        (node.type === "ExportNamedDeclaration" && !node.declaration),
+    );
+  } else {
+    const exportList = /export\s*[{*]/y;
+    ranges = [...record.staticImports];
+    for (const statement of record.staticExports) {
       exportList.lastIndex = statement.start;
-      return exportList.test(code);
-    }),
-    ...record.staticExports.filter(isIndirect).flatMap((statement) => statement.entries),
-  ].sort((a, b) => a.start - b.start);
+      if (exportList.test(code)) ranges.push(statement);
+    }
+    ranges.sort((a, b) => a.start - b.start);
+  }
   let body = "";
   let offset = 0;
   for (const range of ranges) {
@@ -434,18 +489,20 @@ export async function readClientModuleBindings(options: {
   body += code.slice(offset);
 
   const reexports: { id: string; exportName: string; importName: string }[] = [];
-  // Export names of local bindings, keyed by local name, or for indirect
-  // exports by the position of the imported name in the import statement
-  // (their recorded import name is the local name for default imports).
-  const localExports = new Map<string, string[]>();
-  const addLocalExport = (key: string, exportName: string) =>
-    localExports.set(key, [...(localExports.get(key) ?? []), exportName]);
+  // Local exports use the binding name. Indirect exports use its source offset.
+  // A namespace has no name offset, but is unique within its import statement.
+  const localExports = new Map<string | number, string[]>();
+  function addLocalExport(key: string | number, exportName: string): void {
+    const names = localExports.get(key);
+    if (names) names.push(exportName);
+    else localExports.set(key, [exportName]);
+  }
   for (const statement of record.staticExports) {
     for (const entry of statement.entries) {
       const exportName = importedName(entry.exportName.kind, entry.exportName.name);
       const importName = importedName(entry.importName.kind, entry.importName.name);
       if (entry.moduleRequest && isIndirect(statement)) {
-        addLocalExport(`\0${entry.importName.start}`, exportName);
+        addLocalExport(entry.importName.start ?? statement.start, exportName);
       } else if (entry.moduleRequest) {
         reexports.push({ id: ids.get(entry.moduleRequest.value)!, exportName, importName });
       } else if (entry.localName.name !== null) {
@@ -464,8 +521,7 @@ export async function readClientModuleBindings(options: {
       const local = entry.localName.value;
       const exportNames = [
         ...(localExports.get(local) ?? []),
-        ...((entry.importName.start !== null && localExports.get(`\0${entry.importName.start}`)) ||
-          []),
+        ...(localExports.get(entry.importName.start ?? statement.start) ?? []),
       ];
       if (
         exportNames.length > 0 &&

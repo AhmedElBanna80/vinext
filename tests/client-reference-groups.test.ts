@@ -401,6 +401,106 @@ describe("collectClientReferencePreloadPlan", () => {
     expect(preloads(plan, plan.routes.get("/client")!)).toEqual(["/app/client/page.tsx"]);
   });
 
+  it("lists the files a route renders whatever happens, not its boundaries", () => {
+    const files = {
+      layout: "/app/layout.tsx",
+      template: "/app/dash/template.tsx",
+      page: "/app/dash/page.tsx",
+      loading: "/app/dash/loading.tsx",
+      error: "/app/dash/error.tsx",
+      notFound: "/app/not-found.tsx",
+      feedDefault: "/app/dash/@feed/default.tsx",
+      feedLayout: "/app/dash/@feed/layout.tsx",
+      feedLoading: "/app/dash/@feed/loading.tsx",
+      teamPage: "/app/dash/@team/page.tsx",
+      teamDefault: "/app/dash/@team/default.tsx",
+      teamLayout: "/app/dash/@team/layout.tsx",
+    };
+    // Each file imports a client reference of its own, named after it.
+    const plan = collectClientReferencePreloadPlan({
+      clientReferenceIds: new Set(Object.keys(files).map((name) => `/${name}-ref.tsx`)),
+      entryIds: ["\0entry"],
+      getModuleInfo: moduleInfo(
+        Object.fromEntries(
+          Object.entries(files).map(([name, file]) => [file, [`/${name}-ref.tsx`]]),
+        ),
+      ),
+      routes: [
+        {
+          ...route("/dash", files.page, [files.layout]),
+          templates: [files.template],
+          loadingPath: files.loading,
+          errorPath: files.error,
+          notFoundPath: files.notFound,
+          parallelSlots: [
+            {
+              pagePath: null,
+              defaultPath: files.feedDefault,
+              layoutPath: files.feedLayout,
+              loadingPath: files.feedLoading,
+              errorPath: null,
+              interceptingRoutes: [],
+            },
+            {
+              pagePath: files.teamPage,
+              defaultPath: files.teamDefault,
+              layoutPath: files.teamLayout,
+              loadingPath: null,
+              errorPath: null,
+              interceptingRoutes: [],
+            },
+          ],
+        } as never,
+      ],
+    });
+
+    const reached = (indices: number[]) => indices.flatMap((file) => plan.files[file]!);
+    expect(reached(plan.routes.get("/dash")!)).toHaveLength(Object.keys(files).length);
+    // In render order, outer segments first. A slot's own layout wraps only
+    // its page, not its default.
+    expect(reached(plan.rendered.get("/dash")!)).toEqual([
+      "/layout-ref.tsx",
+      "/template-ref.tsx",
+      "/page-ref.tsx",
+      "/teamLayout-ref.tsx",
+      "/feedDefault-ref.tsx",
+      "/teamPage-ref.tsx",
+    ]);
+  });
+
+  it("lists what each rendered file reaches through static imports alone", () => {
+    const plan = collectClientReferencePreloadPlan({
+      alwaysRoots: ["/app/global-error.tsx"],
+      clientReferenceIds: new Set(["/link.tsx", "/shared.tsx", "/lazy.tsx", "/boundary.tsx"]),
+      entryIds: ["\0entry"],
+      getModuleInfo: moduleInfo(
+        {
+          "/app/page.tsx": ["/app/view.tsx", "/link.tsx"],
+          "/app/view.tsx": ["/shared.tsx"],
+          "/app/error.tsx": ["/boundary.tsx"],
+          "/app/global-error.tsx": ["/link.tsx"],
+        },
+        {
+          "\0entry": ["/app/page.tsx", "/app/about/page.tsx"],
+          "/app/page.tsx": ["/lazy.tsx"],
+          "/app/about/page.tsx": ["/shared.tsx"],
+        },
+      ),
+      routes: [
+        { ...route("/", "/app/page.tsx"), errorPath: "/app/error.tsx" } as never,
+        route("/about", "/app/about/page.tsx"),
+      ],
+    });
+
+    // Neither "/link.tsx" (global-error reaches it too) nor "/shared.tsx"
+    // (another page imports it dynamically) is left out.
+    const [page] = plan.rendered.get("/")!;
+    expect(plan.staticFiles[page!]).toEqual(["/shared.tsx", "/link.tsx"]);
+    expect(plan.staticFiles.flat()).not.toContain("/boundary.tsx");
+    expect(plan.staticOnly).not.toContain("/shared.tsx");
+    expect(plan.always).toContain("/link.tsx");
+  });
+
   it("canonicalizes route files and entry stops", () => {
     const plan = collectClientReferencePreloadPlan({
       canonicalizeModuleId: (id) => id.replace("/link/", "/real/"),
@@ -685,6 +785,44 @@ describe("measureClientReferenceGroupCosts with module bindings", () => {
       { id: "/a.js", exportName: "A", importName: "default" },
       { id: "/a.js", exportName: "c", importName: "b" },
     ]);
+  });
+
+  it("counts export-like text in literals and comments around indirect exports", async () => {
+    const before = 'const marker = "export {}"; // export { };';
+    const after = "export const label = `export { }`; /* export {}; */";
+    const bindings = await readClientModuleBindings({
+      code: [
+        'import a, { b } from "./a.js";',
+        before,
+        "export { a };",
+        "export { b as B };",
+        after,
+      ].join("\n"),
+      importedIds: ["/a.js"],
+      resolve: async () => "/a.js",
+    });
+
+    expect(bindings?.bytes).toBe(Buffer.byteLength(`\n${before}\n\n\n${after}`));
+  });
+
+  it("distinguishes namespace re-exports from each other and from a default import", async () => {
+    const bindings = await readClientModuleBindings({
+      code: [
+        'import logo, * as icons from "./icons.js";',
+        'import * as fonts from "./fonts.js";',
+        "export { icons as Icons, fonts as Fonts };",
+        "export const Logo = logo;",
+      ].join("\n"),
+      importedIds: ["/icons.js", "/fonts.js"],
+      resolve: async (specifier) => specifier.slice(1),
+    });
+
+    expect(bindings?.imports).toContainEqual({ id: "/icons.js", names: new Set(["default"]) });
+    expect(bindings?.reexports).toEqual([
+      { id: "/icons.js", exportName: "Icons", importName: "*" },
+      { id: "/fonts.js", exportName: "Fonts", importName: "*" },
+    ]);
+    expect(bindings?.bytes).toBe(Buffer.byteLength("\n\n\nexport const Logo = logo;"));
   });
 
   it("keeps imported bindings that the module also uses as plain imports", async () => {

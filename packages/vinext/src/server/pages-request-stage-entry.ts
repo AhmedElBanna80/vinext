@@ -25,10 +25,14 @@ import {
   filterInternalHeaders,
   guardProtocolRelativeUrl,
   haveSameHeaders,
+  canonicalizeRequestPathname,
+  canonicalizeRequestUrl,
   stripRequestUrlFragment,
   withRequestHeaders,
 } from "./request-pipeline.js";
 import { notFoundStaticAssetResponse } from "./http-error-responses.js";
+import { withRequestStageBypassCacheState } from "./cache-headers.js";
+import { isExternalUrl } from "../utils/external-url.js";
 import { applyMiddlewareResponseHeadersToRequest } from "../utils/middleware-request-headers.js";
 import { assetPrefixPathname, isNextStaticPath } from "../utils/asset-prefix.js";
 import { resolveClientBuildFile } from "./client-build-files.js";
@@ -40,6 +44,7 @@ import {
   VINEXT_CACHEABILITY_PROBE_HEADER,
   VINEXT_CACHEABILITY_PROBE_QUERY_PARAM,
   VINEXT_EXPECTED_WORKER_VERSION_HEADER,
+  VINEXT_PAGES_NO_FALLBACK_HEADER,
   VINEXT_PRERENDER_SECRET_HEADER,
   VINEXT_REVALIDATE_HOST_HEADER,
 } from "./headers.js";
@@ -115,6 +120,16 @@ export type PagesWorkerExecutionContext = {
   passThroughOnException?(): void;
   cache?: unknown;
 } & VinextRequestStageContext;
+
+/** The page handler's `fallback: false` rejection, which routing resumes past. */
+function isPagesNoFallbackRejection(props: WorkerResponseStageProps, response: Response): boolean {
+  return (
+    props.kind === "pages-page" &&
+    props.renderOptions?.reportNoFallback === true &&
+    response.status === 404 &&
+    response.headers.has(VINEXT_PAGES_NO_FALLBACK_HEADER)
+  );
+}
 
 type PagesStageRuntimeDispatch = (
   request: Request,
@@ -298,7 +313,7 @@ function handleRequest(
       getStatus: (response) => response?.status,
       headers: request.headers,
       method: request.method,
-      target: url.pathname + url.search,
+      target: canonicalizeRequestPathname(url.pathname) + url.search,
     });
   };
   return platformCtx &&
@@ -382,14 +397,26 @@ async function handleRequestImpl(
       stageEnv,
       stageCtx,
     ) => {
-      responseStageDispatched = true;
-      return dispatchResponseStage(stageRequest, props, options, stageEnv, stageCtx);
+      const dispatched = dispatchResponseStage(stageRequest, props, options, stageEnv, stageCtx);
+      // A `fallback: false` rejection is internal transport: routing resumes
+      // and something else answers, which may never reach the response stage.
+      if (props.kind !== "pages-page" || !props.renderOptions?.reportNoFallback) {
+        responseStageDispatched = true;
+        return dispatched;
+      }
+      return dispatched.then((response) => {
+        if (!isPagesNoFallbackRejection(props, response)) responseStageDispatched = true;
+        return response;
+      });
     };
 
     if (!didValidateCdnRequest) {
       const cdnValidationResponse = await validateCdnRequest(request);
       if (cdnValidationResponse) return cdnValidationResponse;
     }
+    // CDN validation receives the request as sent, while middleware, config
+    // rules, and routing see `/%61dmin` as `/admin`.
+    request = canonicalizeRequestUrl(request);
 
     // Strip internal headers from inbound requests so callers cannot forge
     // framework state. Request.headers is immutable in Workers.
@@ -508,6 +535,9 @@ async function handleRequestImpl(
     let speculativeRenderRequest: Request | null = null;
     // The middleware response alone, before next.config headers are staged.
     let middlewareResponseHeaders: Headers | undefined;
+    // Whether middleware answered the request itself, by a redirect, its own
+    // response or an external rewrite.
+    let middlewareAnswered = false;
 
     const deps: PagesPipelineDeps = {
       assetPrefix: vinextConfig?.assetPrefix,
@@ -541,6 +571,9 @@ async function handleRequestImpl(
                 middlewareOptions,
               );
               middlewareResponseHeaders = undefined;
+              middlewareAnswered =
+                !result.continue ||
+                (result.rewriteUrl !== undefined && isExternalUrl(result.rewriteUrl));
               if (result.responseHeaders) {
                 middlewareResponseHeaders = new Headers();
                 for (const [key, value] of result.responseHeaders) {
@@ -551,15 +584,29 @@ async function handleRequestImpl(
             }
           : null,
       renderPage: (req, resolvedUrl, options, stagedHeaders) => {
-        if (options?.renderErrorPageOnMiss === false && req.body !== null && !req.bodyUsed) {
+        // A page that may reject the path is speculative too: the route that
+        // answers once routing resumes still needs the request body.
+        if (
+          (options?.renderErrorPageOnMiss === false || options?.reportNoFallback === true) &&
+          req.body !== null &&
+          !req.bodyUsed
+        ) {
           speculativeRenderRequest = req;
         }
         const stageRequest =
           speculativeRenderRequest === req && req.body !== null && !req.bodyUsed
             ? attachRequestCfMetadata(req.clone(), req)
             : req;
+        // A render past a rejecting `fallback: false` page is classified by the
+        // route it renders.
         const matchedPage =
-          typeof matchPageRoute === "function" ? matchPageRoute(resolvedUrl, req) : null;
+          typeof matchPageRoute === "function"
+            ? matchPageRoute(
+                resolvedUrl,
+                req,
+                options?.noFallbackRoutes?.length ? new Set(options.noFallbackRoutes) : undefined,
+              )
+            : null;
         const cache =
           forceCacheBypass || probeMode
             ? "bypass"
@@ -631,6 +678,31 @@ async function handleRequestImpl(
           ctx,
         );
         const responsePromise = dispatched.then((response) => {
+          // A dispatcher that answered without reading the copied body (a
+          // cache hit, say) would leave it holding the whole upload. Best
+          // effort: a tee branch's cancel settles only with the other one.
+          if (stageRequest !== req && !stageRequest.bodyUsed) {
+            void stageRequest.body?.cancel().catch(() => {});
+          }
+          // The rejection carries the rejecting page's policy, which must not
+          // shape whatever answers once routing resumes.
+          if (isPagesNoFallbackRejection(props, response)) {
+            // Resumed routing answers with something else, which a policy an
+            // earlier speculative render captured must not shape either.
+            sharedResponseHeaders = null;
+            sharedOuterPolicyHeaders = null;
+            return response;
+          }
+          // The page answered on its copy, so nothing reads the replay source
+          // unless a route-miss render may still be followed by another one.
+          if (
+            stageRequest !== req &&
+            options?.reportNoFallback === true &&
+            options.renderErrorPageOnMiss !== false &&
+            !req.bodyUsed
+          ) {
+            void req.body?.cancel().catch(() => {});
+          }
           const consumed = consumePagesResponseStagePolicyOwner(response);
           if (cache === "shared") {
             if (isSharedStaticPage && stagedHeaders) {
@@ -765,6 +837,9 @@ async function handleRequestImpl(
     ): Promise<Response | null> => {
       const sourceUrl = new URL(sourceRequest.url);
       if (guardProtocolRelativeUrl(sourceUrl.pathname, sourceUrl.search)) return null;
+      // Canonicalized like a direct request, so the pipeline's middleware and
+      // config rules see `/%61dmin.png` as the `/admin.png` it resolves.
+      sourceUrl.pathname = canonicalizeRequestPathname(sourceUrl.pathname);
       const sourceHadBasePath = !basePath || hasBasePath(sourceUrl.pathname, basePath);
       const sourcePathname = stripBasePath(sourceUrl.pathname, basePath);
       if (isNextDataPathname(sourcePathname)) return null;
@@ -839,6 +914,16 @@ async function handleRequestImpl(
       let response = result.response;
       if (sharedResponseHeaders && sharedOuterPolicyHeaders) {
         reconcileCdnResponseHeadersAfterOuterPolicy(response.headers, sharedOuterPolicyHeaders);
+      }
+      // Middleware or a next.config redirect or external rewrite answered in
+      // this uncached request stage, so a staged response stage and its
+      // shared cache never see this request. A fallback external rewrite
+      // answers after the response stage rendered a miss, and replaces it.
+      if (
+        !forceCacheBypass &&
+        ((middlewareAnswered && !responseStageDispatched) || result.configAnswered)
+      ) {
+        response = withRequestStageBypassCacheState(response);
       }
       if (probeMode && probeRoute && !responseStageDispatched) {
         const { finalizeRequestStageCacheabilityProbe } = await import("./cacheability-request.js");
